@@ -1,0 +1,210 @@
+#include <WiFi.h>
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_ADXL345_U.h>
+#include <WebSocketsClient.h>
+
+// --- CONFIGURACIÓN DE RED ---
+const char* ssid = "INFINITUM8BAF";
+const char* password = "HfWnWge44q";
+const char* websocket_server_host = "192.168.1.79"; 
+const uint16_t websocket_server_port = 8765;
+
+// --- CONFIGURACIÓN DE SENSORES Y TIEMPO ---
+const long sendInterval = 50; // Enviar datos cada 50 milisegundos
+const int TRIG_PIN = 10;
+const int ECHO_PIN = 20;
+const unsigned long SENSOR_TIMEOUT_US = 30000; // Timeout para el sensor ultrasónico (30ms)
+
+// --- OBJETOS GLOBALES ---
+Adafruit_ADXL345_Unified accel = Adafruit_ADXL345_Unified(12345);
+WebSocketsClient webSocket;
+unsigned long lastSendTime = 0;
+
+volatile float latestDistance = -1.0; 
+volatile bool newDistanceDataAvailable = false;
+SemaphoreHandle_t distanceMutex;
+
+volatile unsigned long echoStartTime_us = 0;
+volatile unsigned long echoEndTime_us = 0;
+volatile bool measurementInProgress = false;
+
+// <<< CAMBIO: FUNCIÓN DE SERVICIO DE INTERRUPCIÓN (ISR) ---
+// Esta función se ejecuta CADA VEZ que el estado del ECHO_PIN cambia.
+// Debe ser lo más rápida posible. No usar Serial.print ni delays aquí.
+// ICACHE_RAM_ATTR asegura que la función se carga en la RAM para una ejecución más rápida.
+void ICACHE_RAM_ATTR onEchoPinChange() {
+  if (digitalRead(ECHO_PIN) == HIGH) {
+    // Flanco de subida: Inicia el pulso de eco
+    echoStartTime_us = micros();
+  } else {
+    // Flanco de bajada: Finaliza el pulso de eco
+    echoEndTime_us = micros();
+    measurementInProgress = false; // Marcamos que la medición ha terminado
+  }
+}
+
+// --- FUNCIÓN PARA LA TAREA DEL SENSOR DE DISTANCIA (CORRE EN CORE 0) ---
+void distanceSensorTask(void *parameter) {
+  Serial.println("Tarea del sensor de distancia (con interrupciones) iniciada en Core 0.");
+  
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  // <<< CAMBIO: Adjuntamos la interrupción al pin de eco
+  attachInterrupt(digitalPinToInterrupt(ECHO_PIN), onEchoPinChange, CHANGE);
+
+  for(;;) {
+    // 1. Iniciar una nueva medición
+    measurementInProgress = true;
+    echoStartTime_us = 0;
+    echoEndTime_us = 0;
+    
+    digitalWrite(TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, LOW);
+
+    unsigned long triggerTime = micros(); // Momento en que disparamos el sensor
+    
+    // 2. Esperar a que la medición termine (o se agote el tiempo de espera)
+    // Este bucle no bloquea el core, simplemente espera y cede tiempo con vTaskDelay.
+    while (measurementInProgress) {
+      if (micros() - triggerTime > SENSOR_TIMEOUT_US) {
+        // Timeout! El eco nunca regresó.
+        break; 
+      }
+      vTaskDelay(1 / portTICK_PERIOD_MS); // Pequeña pausa para ceder el CPU
+    }
+
+    float measuredDistance;
+    // 3. Calcular la distancia si la medición fue exitosa
+    if (echoEndTime_us > echoStartTime_us) {
+      unsigned long duration = echoEndTime_us - echoStartTime_us;
+      measuredDistance = duration * 0.034 / 2.0;
+    } else {
+      // La medición falló (timeout)
+      measuredDistance = -1.0;
+    }
+
+    // 4. Bloquear el mutex para actualizar las variables compartidas de forma segura
+    if (xSemaphoreTake(distanceMutex, (TickType_t)10) == pdTRUE) {
+      latestDistance = measuredDistance;
+      newDistanceDataAvailable = true;
+      xSemaphoreGive(distanceMutex);
+    }
+    
+    // 5. Pausar la tarea para controlar la frecuencia de medición
+    //vTaskDelay(20 / portTICK_PERIOD_MS); // Realiza una medición aprox. cada 20ms
+  }
+}
+
+// --- FUNCIÓN DE EVENTOS WEBSOCKET (SIN CAMBIOS) ---
+void webSocketEvent(WStype_t type, uint8_t * payload, size_t length) {
+    switch(type) {
+        case WStype_DISCONNECTED:
+            Serial.printf("[WSc] Desconectado!\n");
+            break;
+        case WStype_CONNECTED:
+            Serial.printf("[WSc] Conectado a la URL: %s\n", payload);
+            break;
+        case WStype_TEXT:
+            Serial.printf("[WSc] Recibido: %s\n", payload);
+            break;
+        case WStype_BIN: // No se usa en este ejemplo
+        case WStype_ERROR:
+        case WStype_FRAGMENT_TEXT_START:
+        case WStype_FRAGMENT_BIN_START:
+        case WStype_FRAGMENT:
+        case WStype_FRAGMENT_FIN:
+            break;
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(1000);
+    
+    // <<< CAMBIO: Los pinMode se mueven a la tarea del sensor
+    // pinMode(TRIG_PIN, OUTPUT);
+    // pinMode(ECHO_PIN, INPUT);
+
+    distanceMutex = xSemaphoreCreateMutex();
+    if (distanceMutex == NULL) {
+      Serial.println("Error al crear el Mutex!");
+    }
+
+    xTaskCreatePinnedToCore(
+        distanceSensorTask,     // Función de la tarea
+        "DistanceSensorTask",   // Nombre de la tarea
+        4096,                   // Tamaño del stack
+        NULL,                   // Parámetros
+        1,                      // Prioridad
+        NULL,                   // Handle
+        0);                     // Anclar al Core 0
+
+    // El resto del setup se ejecuta en Core 1 por defecto
+    Wire.begin(8, 9);
+    if (!accel.begin()) {
+        Serial.println("No se pudo encontrar el ADXL345. Revisa las conexiones.");
+        while (1) delay(10);
+    }
+    accel.setRange(ADXL345_RANGE_4_G);
+    
+    WiFi.begin(ssid, password);
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(500); Serial.print(".");
+    }
+    Serial.println("\nConexión WiFi exitosa!");
+
+    webSocket.begin(websocket_server_host, websocket_server_port, "/");
+    webSocket.onEvent(webSocketEvent);
+    webSocket.setReconnectInterval(5000);
+}
+
+// --- LOOP PRINCIPAL (CORRE EN CORE 1) ---
+// Esta función no necesita casi ningún cambio.
+void loop() {
+    webSocket.loop();
+
+    unsigned long currentTime = millis();
+    if (currentTime - lastSendTime > sendInterval) {
+        unsigned long delta_t = currentTime - lastSendTime;
+        lastSendTime = currentTime;
+
+        if (webSocket.isConnected()) {
+            sensors_event_t event; 
+            accel.getEvent(&event);
+            float accelX = event.acceleration.x;
+            float accelY = event.acceleration.y;
+            float accelZ = event.acceleration.z;
+
+            float distanceToSend = -1.0;
+            bool dataWasNew = false;
+            
+            if (xSemaphoreTake(distanceMutex, (TickType_t)10) == pdTRUE) {
+              if (newDistanceDataAvailable) {
+                distanceToSend = latestDistance;
+                newDistanceDataAvailable = false; // Marcar como leído
+                dataWasNew = true;
+              }
+              xSemaphoreGive(distanceMutex);
+            }
+
+            char jsonBuffer[200];
+            char distStr[20];
+
+            if (dataWasNew && distanceToSend >= 0) {
+              sprintf(distStr, "%.2f", distanceToSend);
+            } else {
+              strcpy(distStr, "null");
+            }
+
+            sprintf(jsonBuffer, "{\"x\":%.2f, \"y\":%.2f, \"z\":%.2f, \"dt\":%lu, \"dist\":%s}",
+                    accelX, accelY, accelZ, delta_t, distStr);
+            Serial.println(jsonBuffer);
+            
+            webSocket.sendTXT(jsonBuffer);
+        }
+    }
+}
